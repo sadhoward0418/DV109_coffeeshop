@@ -1,3 +1,31 @@
+"""
+search&storage.py
+內政部戶政司「人口統計資料 > 快速下載」自動下載 + 臺北市大安、信義、中山三區資料整理
+
+每次執行會：
+1. 到戶政司快速下載頁檢查兩份資料有沒有更新，有就下載到 data/raw/：
+   - 03. 鄉鎮戶數及人口數(9701)          （每月更新，取最新月份）
+   - 16. 鄉鎮市區人口數按性別及年齡分(96)  （每年更新，取最新年度）
+2. 在畫面上印出三區「最新月份」與「最新年度」的資料，讓你確認。
+3. 加上 --csv 才會存成乾淨的 CSV 到 data/clean/。
+
+安裝
+    pip install -r requirements.txt
+    （瀏覽器第一次執行時會自動安裝；也可以手動執行 python -m playwright install chromium）
+
+使用（在 C:\\咖啡廳分析 底下）
+    python "search&storage.py"             # 檢查更新 + 印出資料
+    python "search&storage.py" --offline   # 不上網，只印出已下載的資料
+    python "search&storage.py" --csv       # 確認無誤後，印出並存成 CSV
+    python "search&storage.py" --show      # 顯示瀏覽器（除錯用）
+    python "search&storage.py" --force     # 不管多久前檢查過，立刻上網檢查
+
+資料夾結構（預設在程式旁的 data）
+    data/
+    ├── raw/        原始 Excel（每次有更新就多一個檔）
+    ├── clean/      --csv 產生的乾淨 CSV
+    └── state.json  上次下載紀錄，用來判斷有沒有更新
+"""
 
 import argparse
 import hashlib
@@ -26,6 +54,7 @@ DATASETS = [
 PREFERRED_FORMAT = "XLS"          # 也可改成 "ODS"
 TARGET_CITY = "臺北市"
 TARGET_DISTRICTS = ["大安區", "信義區", "中山區"]
+CHECK_INTERVAL_HOURS = 12        # 距離上次檢查不到 12 小時就不再上網（資料最快也是每月才更新）
 TAIPEI_CODE_PREFIX = "63000"      # 臺北市區域代碼開頭（大安 63000030、臺中市大安是 66000220）
 # ========================================================
 
@@ -83,15 +112,15 @@ def open_panel(page):
     probe = DATASETS[0]["title"]
     for url in (PANEL_URL, PORTAL_URL):
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(3000)
-        frames = [f for f in page.frames if "awFastDownload" in f.url] + [page.main_frame]
-        for f in frames:
-            try:
-                if f.get_by_text(probe).count() > 0:
-                    print(f"使用頁面：{f.url}")
-                    return f
-            except Exception:
-                pass
+        for _ in range(60):                       # 清單一出現就繼續，最多等 15 秒
+            frames = [f for f in page.frames if "awFastDownload" in f.url] + [page.main_frame]
+            for f in frames:
+                try:
+                    if f.get_by_text(probe).count() > 0:
+                        return f
+                except Exception:
+                    pass
+            page.wait_for_timeout(250)
     raise RuntimeError("找不到快速下載清單，網站可能改版了，請用 --show 觀察畫面。")
 
 
@@ -112,7 +141,7 @@ def trigger_item(frame, title: str) -> None:
 
 
 def find_modal(frame, page, seconds: float = 8):
-    for _ in range(int(seconds * 4)):
+    for _ in range(max(1, int(seconds * 4))):
         for fr in [frame] + [f for f in page.frames if f is not frame]:
             loc = fr.locator(MODAL_SELECTOR)
             if loc.count() > 0:
@@ -162,7 +191,7 @@ def configure_modal(modal, page, inspect: bool) -> str:
             best = max(nums, key=lambda o: int(_digits(o["v"]) or _digits(o["t"])))
             s.select_option(value=best["v"])
             period_parts.append(_digits(best["t"]) or _digits(best["v"]))
-        page.wait_for_timeout(800)               # 選了年份後月份可能要重新載入
+        page.wait_for_timeout(500)               # 選了年份後月份可能要重新載入
 
     # 若格式是用 radio 選的
     radios = modal.locator("input[type=radio]")
@@ -193,15 +222,27 @@ def click_modal_button(modal, frame, name: str) -> bool:
 def process_dataset(ds, frame, page, catcher, state, out_dir: Path, force: bool, inspect: bool):
     key, title = ds["key"], ds["title"]
     prev = state.get(key, {})
+    if not resolve_file(prev, out_dir):
+        # 紀錄說下載過，但這台電腦上沒有檔案（例如 state.json 從別台電腦帶過來）→ 當作沒下載過
+        prev = {}
     print(f"\n=== {title} ===")
 
     catcher.clear()
     trigger_item(frame, title)
-    dl = catcher.wait(page, 6)
     period = ""
 
-    if dl is None:   # 沒直接下載 → 應該跳出了選年月的視窗
-        modal = find_modal(frame, page)
+    # 同時等「直接下載」或「跳出選年月視窗」，哪個先出現就處理哪個（不再空等）
+    dl, modal = None, None
+    for _ in range(60):                           # 最多 15 秒
+        if catcher.items:
+            dl = catcher.items.pop(0)
+            break
+        modal = find_modal(frame, page, seconds=0)
+        if modal is not None:
+            break
+        page.wait_for_timeout(250)
+
+    if dl is None:   # 跳出了選年月的視窗
         if modal is None:
             raise RuntimeError("點了項目但沒有下載也沒有視窗，請用 --show --inspect 檢查。")
         period = configure_modal(modal, page, inspect)
@@ -244,7 +285,7 @@ def process_dataset(ds, frame, page, catcher, state, out_dir: Path, force: bool,
     state[key] = {
         "period": period or prev.get("period", ""),
         "sha256": digest,
-        "file": str(dest),
+        "file": dest.relative_to(out_dir).as_posix(),   # 存相對路徑，換電腦也能用
         "downloaded_at": datetime.now().isoformat(timespec="seconds"),
     }
     print(f"已下載新檔：{dest}")
@@ -269,13 +310,24 @@ def _num(v):
         return None
 
 
-def read_all_sheets(xls_path: Path) -> dict:
-    """讀取所有工作表；有裝 python-calamine 就用它（較快、沒有棄用警告），否則用預設引擎。"""
-    import pandas as pd
-    try:
-        return pd.read_excel(xls_path, sheet_name=None, header=None, dtype=str, engine="calamine")
-    except (ImportError, ValueError):
-        return pd.read_excel(xls_path, sheet_name=None, header=None, dtype=str)
+class Workbook:
+    """只在需要時才讀某個工作表（年度檔有 19 張表，只讀最新那張就好）。
+    有裝 python-calamine 就用它（快很多、沒有棄用警告），否則用預設引擎。"""
+
+    def __init__(self, xls_path: Path):
+        import pandas as pd
+        try:
+            self._book = pd.ExcelFile(xls_path, engine="calamine")
+        except (ImportError, ValueError):
+            self._book = pd.ExcelFile(xls_path)
+        self.sheet_names = [str(n) for n in self._book.sheet_names]
+
+    def sheet(self, name):
+        return self._book.parse(name, header=None, dtype=str)
+
+    def items(self):
+        for n in self.sheet_names:
+            yield n, self.sheet(n)
 
 
 COUNTY_RE = re.compile(rf"^([{HAN}]{{2}}[市縣])(?![{HAN}])")
@@ -292,7 +344,7 @@ def parse_monthly(xls_path: Path):
     """
     import pandas as pd
 
-    for sheet_name, df in read_all_sheets(xls_path).items():
+    for sheet_name, df in Workbook(xls_path).items():   # 逐張讀，找到就停
         cells = [[_norm(v) for v in row] for row in df.itertuples(index=False)]
         city = TARGET_CITY if TARGET_CITY in sheet_name else None
         first_data, hits = None, {}
@@ -376,12 +428,12 @@ def parse_yearly_latest(xls_path: Path):
     """
     import pandas as pd
 
-    sheets = read_all_sheets(xls_path)
-    years = {int(_digits(n)): n for n in sheets if _digits(n)}
+    book = Workbook(xls_path)
+    years = {int(_digits(n)): n for n in book.sheet_names if _digits(n)}
     if not years:
         return None, None
     year = max(years)
-    df = sheets[years[year]]
+    df = book.sheet(years[year])                  # 只讀最新年度這一張
 
     h = _find_header(df)
     if not h:
@@ -461,10 +513,20 @@ def setup_pandas_display():
     pd.set_option("display.max_rows", 200)
 
 
-def latest_file(state, key):
+def resolve_file(info: dict, out_dir: Path):
+    """把 state.json 裡的檔案路徑轉成這台電腦上的實際路徑；檔案不存在就回傳 None。"""
+    if not info.get("file"):
+        return None
+    f = Path(info["file"])
+    if not f.is_absolute():
+        f = out_dir / f
+    return f if f.exists() else None
+
+
+def latest_file(state, key, out_dir: Path):
     info = state.get(key, {})
-    f = Path(info.get("file", "")) if info.get("file") else None
-    return (f, info.get("period", "")) if f and f.exists() else (None, "")
+    f = resolve_file(info, out_dir)
+    return (f, info.get("period", "")) if f else (None, "")
 
 
 def show_and_save(state, out_dir: Path, save_csv: bool):
@@ -472,7 +534,7 @@ def show_and_save(state, out_dir: Path, save_csv: bool):
     clean_dir = out_dir / "clean"
 
     # ---- 最新月份 ----
-    f, period = latest_file(state, DATASETS[0]["key"])
+    f, period = latest_file(state, DATASETS[0]["key"], out_dir)
     print("\n" + "=" * 70)
     if not f:
         print("【每月】還沒有下載到「鄉鎮戶數及人口數」。")
@@ -491,7 +553,7 @@ def show_and_save(state, out_dir: Path, save_csv: bool):
                 print(f"  → 已存 {out}")
 
     # ---- 最新年度 ----
-    f, _ = latest_file(state, DATASETS[1]["key"])
+    f, _ = latest_file(state, DATASETS[1]["key"], out_dir)
     print("\n" + "=" * 70)
     if not f:
         print("【每年】還沒有下載到「鄉鎮市區人口數按性別及年齡分」。")
@@ -508,7 +570,7 @@ def show_and_save(state, out_dir: Path, save_csv: bool):
         is_ratio = idx.endswith("%") or "比" in idx or "指數" in idx
         t.loc[idx] = [f"{v:.1f}" if is_ratio else f"{int(v):,}" for v in t.loc[idx]]
     print(t.to_string())
-    print("\n◆ 五歲年齡組人口")
+    print("\n◆ 以五歲為一組進行年齡組區分")
     print(five_year_groups(detail).to_string())
 
     if save_csv:
@@ -526,10 +588,23 @@ def show_and_save(state, out_dir: Path, save_csv: bool):
 
 
 # ======================== 主程式 ========================
+def launch_browser(p, show: bool):
+    """啟動 Chromium；新電腦還沒裝瀏覽器時，自動執行 playwright install chromium 再試一次。"""
+    try:
+        return p.chromium.launch(headless=not show, slow_mo=200 if show else 0)
+    except Exception as e:
+        if "Executable doesn't exist" not in str(e):
+            raise
+        print("這台電腦還沒安裝 Playwright 的瀏覽器，正在自動安裝（只需要一次，約 1–2 分鐘）...")
+        import subprocess
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+        return p.chromium.launch(headless=not show, slow_mo=200 if show else 0)
+
+
 def run_downloads(args, out_dir, state, state_path, errors):
     new_files = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not args.show, slow_mo=200 if args.show else 0)
+        browser = launch_browser(p, args.show)
         context = browser.new_context(accept_downloads=True, locale="zh-TW")
         page = context.new_page()
         catcher = DownloadCatcher(context)
@@ -545,16 +620,29 @@ def run_downloads(args, out_dir, state, state_path, errors):
                 page.screenshot(path=str(out_dir / f"error_{ds['key']}.png"), full_page=True)
             save_state(state_path, state)
         browser.close()
+    if not errors:
+        state["_last_check"] = datetime.now().isoformat(timespec="seconds")
+        save_state(state_path, state)
     return new_files
 
 
+def hours_since_last_check(state):
+    try:
+        return (datetime.now() - datetime.fromisoformat(state["_last_check"])).total_seconds() / 3600
+    except (KeyError, ValueError):
+        return None
+
+
 def main():
+    import time
+    t0 = time.perf_counter()
+
     ap = argparse.ArgumentParser(description="自動下載戶政司人口統計，並印出臺北市三區最新資料")
     ap.add_argument("--dir", default=DEFAULT_DIR, help="資料夾（預設：程式旁的 data）")
     ap.add_argument("--offline", action="store_true", help="不上網，只讀已下載的檔案並印出")
     ap.add_argument("--csv", action="store_true", help="確認印出的資料正確後，加這個參數存成乾淨 CSV")
     ap.add_argument("--show", action="store_true", help="顯示瀏覽器視窗")
-    ap.add_argument("--force", action="store_true", help="強制重新下載")
+    ap.add_argument("--force", action="store_true", help="不管多久前檢查過，都上網重新檢查並下載")
     ap.add_argument("--inspect", action="store_true", help="印出下載視窗結構以便除錯")
     args = ap.parse_args()
 
@@ -565,11 +653,22 @@ def main():
     print(f"資料夾：{out_dir}")
 
     errors = []
-    if not args.offline:
+    since = hours_since_last_check(state)
+    have_files = all(latest_file(state, ds["key"], out_dir)[0] for ds in DATASETS)
+    if args.offline:
+        print("離線模式：不檢查網站。")
+    elif since is not None and since < CHECK_INTERVAL_HOURS and have_files and not args.force:
+        print(f"{since:.1f} 小時前才檢查過網站（間隔設定 {CHECK_INTERVAL_HOURS} 小時），這次略過。"
+              "要立刻檢查請加 --force")
+    else:
+        t = time.perf_counter()
         new_files = run_downloads(args, out_dir, state, state_path, errors)
-        print("\n下載結果：" + (f"新下載 {len(new_files)} 個檔案。" if new_files else "網站沒有新資料，使用現有檔案。"))
+        print("\n下載結果：" + (f"新下載 {len(new_files)} 個檔案。" if new_files else "網站沒有新資料，使用現有檔案。")
+              + f"（檢查網站花 {time.perf_counter() - t:.1f} 秒）")
 
+    t = time.perf_counter()
     show_and_save(state, out_dir, args.csv)
+    print(f"\n讀取並整理 Excel 花 {time.perf_counter() - t:.1f} 秒，總共 {time.perf_counter() - t0:.1f} 秒。")
 
     if errors:
         print("\n有錯誤：\n  " + "\n  ".join(errors))

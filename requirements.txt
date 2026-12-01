@@ -1,0 +1,7 @@
+playwright
+pandas
+xlrd
+openpyxl
+python-calamine
+requests
+shapely
